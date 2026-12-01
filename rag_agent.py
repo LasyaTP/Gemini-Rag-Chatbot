@@ -20,7 +20,7 @@ class RAGAgent:
     """
     Retrieval-Augmented Generation (RAG) agent for querying documents using Gemini.
     """
-    LLM_MODEL = "gemini-2.5-flash"
+    LLM_MODEL = "models/gemini-3.8-flash"
     EMBEDDING_MODEL = "models/gemini-embedding-001"  # change to "models/embedding-001" if this is not found
     USE_LOCAL_EMBEDDINGS = False  # kept so app.py does not break; local embeddings removed
     CHROMA_DB_PATH = "chroma_db"
