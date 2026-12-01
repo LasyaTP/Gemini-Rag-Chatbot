@@ -6,6 +6,7 @@ langchain-core
 langchain-text-splitters
 langchain-google-genai
 langchain-huggingface
+langchain-chroma
 chromadb
 pypdf
 tiktoken
