@@ -55,8 +55,8 @@ with st.sidebar:
     st.header("1. Knowledge Base")
     st.file_uploader("Upload Document (PDF or TXT)", type=["pdf", "txt"], key="file_uploader", on_change=handle_upload, accept_multiple_files=False)
     doc_count = rag_agent.get_document_count()
-    st.metric(label="Indexed Chunks in ChromaDB", value=f"{doc_count:,}")
-    st.caption("Chunks are text snippets ready for retrieval.")
+    st.metric(label="Chunks in Active Document", value=f"{doc_count:,}")
+    st.caption("Queries use only the most recently uploaded document.")
     if doc_count > 0:
         st.button("Clear Vector Database", on_click=handle_clear_db, help="Deletes the local chroma_db folder and resets the agent.")
     st.markdown("---")
