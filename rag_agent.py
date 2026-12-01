@@ -1,13 +1,15 @@
+import hashlib
 import os
-import shutil
+import re
 import tempfile
 from typing import List, Dict
 
+import chromadb
 from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
 from langchain_text_splitters import TokenTextSplitter
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
-from langchain_community.vectorstores import Chroma
+from langchain_chroma import Chroma
 from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
@@ -25,6 +27,7 @@ class RAGAgent:
 
     PROMPT_TEMPLATE = """You are a helpful assistant answering questions based on provided documents.
 Use only the context below. If the answer is not in the context, say you could not find it in the documents.
+If there are multiple questions, answer each one separately in the order asked.
 
 Context from documents:
 {context}
@@ -60,18 +63,46 @@ Answer:"""
         )
         self.chain = self.prompt | self.llm | StrOutputParser()
 
-        self.vector_store = self._initialize_vector_store()
+        self.chroma_client = chromadb.PersistentClient(path=self.CHROMA_DB_PATH)
+        self.latest_collection_path = os.path.join(
+            self.CHROMA_DB_PATH, "latest_collection.txt"
+        )
+        self.active_collection_name = self._load_latest_collection_name()
+        self.vector_store = (
+            self._initialize_vector_store(self.active_collection_name)
+            if self.active_collection_name
+            else None
+        )
         self._setup_retriever()
 
-    def _initialize_vector_store(self) -> Chroma:
-        """Initialize or load the Chroma vector store."""
+    def _load_latest_collection_name(self):
+        if not os.path.exists(self.latest_collection_path):
+            return None
+
+        with open(self.latest_collection_path, encoding="utf-8") as marker:
+            collection_name = marker.read().strip()
+
+        if len(collection_name) != 63 or any(
+            character not in "0123456789abcdef" for character in collection_name
+        ):
+            raise ValueError("Invalid latest document collection marker.")
+
+        return collection_name
+
+    def _initialize_vector_store(self, collection_name: str) -> Chroma:
+        """Initialize or load a document-specific Chroma collection."""
         return Chroma(
-            persist_directory=self.CHROMA_DB_PATH,
+            client=self.chroma_client,
+            collection_name=collection_name,
             embedding_function=self.embeddings,
         )
 
     def _setup_retriever(self):
         """MMR retriever: relevant and diverse passages."""
+        self.retriever = None
+        if self.vector_store is None:
+            return
+
         self.retriever = self.vector_store.as_retriever(
             search_type="mmr",
             search_kwargs={
@@ -94,27 +125,37 @@ Answer:"""
         else:
             raise ValueError("Unsupported file type. Only PDF and TXT files are supported.")
 
+        content_hash = hashlib.sha256(uploaded_file.getbuffer()).hexdigest()
+        collection_name = content_hash[:63]
+        vector_store = self._initialize_vector_store(collection_name)
+        existing_ids = vector_store.get().get("ids", [])
+
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_file:
             tmp_file.write(uploaded_file.getbuffer())
             tmp_path = tmp_file.name
 
         try:
-            if suffix == ".pdf":
-                loader = PyPDFLoader(tmp_path)
-            else:
-                loader = TextLoader(tmp_path, encoding="utf-8")
+            chunks = []
+            if not existing_ids:
+                if suffix == ".pdf":
+                    loader = PyPDFLoader(tmp_path)
+                else:
+                    loader = TextLoader(tmp_path, encoding="utf-8")
 
-            documents = loader.load()
+                documents = loader.load()
 
-            # The temp path would otherwise show up as the "source" name
-            for doc in documents:
-                doc.metadata["source"] = uploaded_file.name
+                # The temp path would otherwise show up as the "source" name
+                for doc in documents:
+                    doc.metadata["source"] = uploaded_file.name
 
-            chunks = self.text_splitter.split_documents(documents)
-            self.vector_store.add_documents(chunks)
+                chunks = self.text_splitter.split_documents(documents)
+                if chunks:
+                    vector_store.add_documents(chunks)
 
-            if hasattr(self.vector_store, "persist"):
-                self.vector_store.persist()
+            self.active_collection_name = collection_name
+            self.vector_store = vector_store
+            with open(self.latest_collection_path, "w", encoding="utf-8") as marker:
+                marker.write(collection_name)
 
             self._setup_retriever()
             return len(chunks)
@@ -132,8 +173,22 @@ Answer:"""
                     "sources": [],
                 }
 
-            # Retrieve once, and use the same docs for the answer and the sources
-            docs = self.retriever.invoke(question)
+            questions = [
+                part.strip()
+                for part in re.split(r"(?<=\?)\s*|\n+", question.strip())
+                if part.strip()
+            ]
+            docs_by_key = {}
+            for subquestion in questions:
+                for doc in self.retriever.invoke(subquestion):
+                    key = (
+                        doc.metadata.get("source"),
+                        doc.metadata.get("page"),
+                        doc.page_content,
+                    )
+                    docs_by_key.setdefault(key, doc)
+
+            docs = list(docs_by_key.values())
             context = "\n\n".join(doc.page_content for doc in docs)
             answer = self.chain.invoke({"context": context, "question": question})
 
@@ -162,6 +217,9 @@ Answer:"""
 
     def get_document_count(self) -> int:
         """Get the number of chunks in the vector store."""
+        if self.vector_store is None:
+            return 0
+
         try:
             all_docs = self.vector_store.get()
             if all_docs and "ids" in all_docs:
@@ -173,13 +231,15 @@ Answer:"""
 
     def clear_database(self):
         """Clear the vector database."""
-        try:
-            # Deleting the collection avoids Windows file-lock errors from rmtree
-            self.vector_store.delete_collection()
-        except Exception as e:
-            print(f"Error deleting collection: {e}")
-            if os.path.exists(self.CHROMA_DB_PATH):
-                shutil.rmtree(self.CHROMA_DB_PATH, ignore_errors=True)
+        for collection in self.chroma_client.list_collections():
+            collection_name = (
+                collection if isinstance(collection, str) else collection.name
+            )
+            self.chroma_client.delete_collection(collection_name)
 
-        self.vector_store = self._initialize_vector_store()
+        if os.path.exists(self.latest_collection_path):
+            os.remove(self.latest_collection_path)
+
+        self.active_collection_name = None
+        self.vector_store = None
         self._setup_retriever()
